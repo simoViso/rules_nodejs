@@ -134,8 +134,8 @@ export class Runfiles {
     const repoMappingPath = path.join(runfilesDir, REPO_MAPPING_RLOCATION);
 
     if (!fs.existsSync(repoMappingPath)) {
-      // The repo mapping manifest only exists with Bzlmod, so it's not an
-      // error if it's missing. Since any repository name not contained in the
+      // The repo mapping manifest may not exist in older Bazel versions or
+      // certain configurations. Since any repository name not contained in the
       // mapping is assumed to be already canonical, no map is equivalent to
       // not applying any mapping.
       return undefined;
@@ -144,17 +144,120 @@ export class Runfiles {
     const repoMappings: RepoMappings = Object.create(null);
     const mappings = fs.readFileSync(repoMappingPath, { encoding: "utf-8" });
 
-    // Each line of the repository mapping manifest has the form:
-    // canonical name of source repo,apparent name of target repo,target repo runfiles directory
-    // https://cs.opensource.google/bazel/bazel/+/1b073ac0a719a09c9b2d1a52680517ab22dc971e:src/main/java/com/google/devtools/build/lib/analysis/RepoMappingManifestAction.java;l=117
+    // Determine parsing strategy based on Bazel's environment variables
+    const isBzlmodEnabled = this.isBzlmodEnabled();
+    
     for (const line of mappings.split("\n")) {
-      if (!line) continue;
-
-      const [sourceRepo, targetRepoApparentName, targetRepoDirectory] = line.split(",");
-
-      (repoMappings[sourceRepo] ??= Object.create(null))[targetRepoApparentName] = targetRepoDirectory;
+      if (!line.trim()) continue;
+      
+      try {
+        if (isBzlmodEnabled) {
+          this.parseBzlmodRepoMappingLine(line, repoMappings);
+        } else {
+          this.parseLegacyRepoMappingLine(line, repoMappings);
+        }
+      } catch (error) {
+        // If parsing fails, try the alternative format as fallback
+        try {
+          if (isBzlmodEnabled) {
+            this.parseLegacyRepoMappingLine(line, repoMappings);
+          } else {
+            this.parseBzlmodRepoMappingLine(line, repoMappings);
+          }
+        } catch (fallbackError) {
+          // Skip malformed lines but continue processing
+          console.warn(`Failed to parse repo mapping line: "${line}". Tried both formats.`);
+        }
+      }
     }
+    
     return repoMappings;
+  }
+
+  private isBzlmodEnabled(): boolean {
+    // Since there are no reliable documented environment variables that explicitly
+    // indicate bzlmod mode, we use multiple heuristics to make the best guess
+    
+    // Check for workspace name pattern - bzlmod uses "_main" as workspace name
+    const workspace = this._env['BAZEL_WORKSPACE'] || this._env['JS_BINARY__WORKSPACE'];
+    if (workspace === '_main') {
+      return true;
+    }
+    
+    // Check target format - bzlmod targets may contain module version indicators
+    const target = this._env['BAZEL_TARGET'] || this._env['JS_BINARY__TARGET'];
+    if (target && target.includes('~')) {
+      return true;
+    }
+    
+    // Check for repository names with version patterns in any environment variable
+    // Bzlmod canonical names often contain ~ with version numbers
+    for (const key in this._env) {
+      const value = this._env[key];
+      if (typeof value === 'string') {
+        // Look for patterns like "foo~1.2.3" which are characteristic of bzlmod
+        if (/\w+~\d+\.\d+/.test(value)) {
+          return true;
+        }
+        
+        // Look for _main/ prefix which is common in bzlmod paths
+        if (value.includes('_main/external/') && value.includes('~')) {
+          return true;
+        }
+      }
+    }
+    
+    // Check if RUNFILES paths contain bzlmod-style repository names
+    const runfilesDir = this._env['RUNFILES_DIR'] || this._env['RUNFILES'];
+    if (runfilesDir && typeof runfilesDir === 'string') {
+      if (runfilesDir.includes('_main') || /\w+~\d+/.test(runfilesDir)) {
+        return true;
+      }
+    }
+    
+    // Default to legacy mode if no bzlmod indicators found
+    // This is the conservative approach - assume legacy unless we have strong evidence of bzlmod
+    return false;
+  }
+
+  private parseBzlmodRepoMappingLine(line: string, repoMappings: RepoMappings): void {
+    // Bzlmod format: canonical name of source repo,apparent name of target repo,target repo runfiles directory
+    // https://cs.opensource.google/bazel/bazel/+/1b073ac0a719a09c9b2d1a52680517ab22dc971e:src/main/java/com/google/devtools/build/lib/analysis/RepoMappingManifestAction.java;l=117
+    const [sourceRepo, targetRepoApparentName, targetRepoDirectory] = line.split(",");
+    
+    if (!sourceRepo || !targetRepoApparentName || !targetRepoDirectory) {
+      throw new Error(`Invalid bzlmod repo mapping format: expected 3 comma-separated parts`);
+    }
+    
+    (repoMappings[sourceRepo] ??= Object.create(null))[targetRepoApparentName] = targetRepoDirectory;
+  }
+
+  private parseLegacyRepoMappingLine(line: string, repoMappings: RepoMappings): void {
+    // Legacy format parsing - handle various possible legacy formats
+    
+    // Try comma-separated format first (might be 2-part instead of 3-part)
+    const commaParts = line.split(',');
+    if (commaParts.length >= 2) {
+      const sourceRepo = commaParts[0];
+      const targetRepoApparentName = commaParts[1];
+      const targetRepoDirectory = commaParts[2] || targetRepoApparentName; // Use apparent name as directory if not specified
+      
+      (repoMappings[sourceRepo] ??= Object.create(null))[targetRepoApparentName] = targetRepoDirectory;
+      return;
+    }
+    
+    // Try space-separated format
+    const spaceParts = line.split(/\s+/);
+    if (spaceParts.length >= 2) {
+      const sourceRepo = spaceParts[0];
+      const targetRepoApparentName = spaceParts[1];
+      const targetRepoDirectory = spaceParts[2] || targetRepoApparentName;
+      
+      (repoMappings[sourceRepo] ??= Object.create(null))[targetRepoApparentName] = targetRepoDirectory;
+      return;
+    }
+    
+    throw new Error(`Unable to parse legacy repo mapping format for line: ${line}`);
   }
 
   /** Resolves the given module path. */
